@@ -25,6 +25,31 @@ import React, { useEffect, useMemo, useState } from "react";
 import T from "../theme";
 
 const API_BASE = "/api/insights";
+
+/* Height of a table's scrollable body. The BODY scrolls, not the page:
+   with the header pinned and the wheel captured inside this box, a long
+   result set no longer drags the whole dashboard down with it. Sized to
+   show ~9 rows, so the KPI strip and tab bar stay on screen while you
+   work down a list. */
+const TABLE_BODY_MAX_H = 520;
+
+/* Every scrollable table body uses THIS object, inline.
+   Deliberately not left to the stylesheet: inline styles can't be lost to
+   a CSS-injection order problem, a duplicated class name, or a build that
+   strips the <style> block — and this behaviour is the whole point of the
+   box, not decoration.
+
+   overscrollBehavior "contain" is what actually stops the page moving:
+   without it the browser CHAINS the wheel to the nearest scrollable
+   ancestor the moment this box hits its top or bottom, so the dashboard
+   lurches even though the table did scroll. */
+const TABLE_BOX_STYLE = {
+  overflow: "auto",
+  maxHeight: TABLE_BODY_MAX_H,
+  overscrollBehavior: "contain",
+  WebkitOverflowScrolling: "touch",
+  borderRadius: 12,
+};
 const PAGE_SIZE = 20;
 
 /* ─── Helpers ─────────────────────────────────────────────────── */
@@ -107,6 +132,19 @@ const GlobalStyle = () => (
 
     .ins-anim   { animation: ins-fade-up 0.45s cubic-bezier(0.22,1,0.36,1) both; }
     .ins-fade   { animation: ins-fade-in 0.35s ease both; }
+
+    /* Table body scrolls on its own. overscroll-behavior:contain is the
+       important bit: without it, hitting the top or bottom of the list
+       hands the wheel back to the page and the whole dashboard lurches.
+       With it, the wheel stays inside the box while the cursor is over
+       the rows, and the page scrolls normally everywhere else.
+
+       Both header rows stay pinned: the main row at top:0 and the
+       sub-caption row at top:34 (set inline per <th>), so a two-tier
+       header survives scrolling intact. z-index keeps them above the
+       body cells, which carry their own backgrounds. */
+    .ins-tablebox { overscroll-behavior: contain; }
+    .ins-tablebox thead th { position: sticky; z-index: 2; }
 
     /* Table <-> graph flip. Only the panel face animates; the KPI strip
        above it is a separate subtree and never re-renders on flip. */
@@ -980,7 +1018,7 @@ function MappingDiagnostics({ diagnostics, agency }) {
 /* ─── Shared table styles ────────────────────────────────────── */
 const thStyle = {
   borderBottom: `1px solid ${T.border}`, background: T.surface, color: T.muted,
-  padding: "11px 14px", textAlign: "left", fontSize: 9, fontWeight: 800,
+  padding: "11px 14px", textAlign: "left", fontSize: 10, fontWeight: 800,
   textTransform: "uppercase", letterSpacing: 1.1, whiteSpace: "nowrap",
   position: "sticky", top: 0, zIndex: 1,
 };
@@ -1014,11 +1052,21 @@ const PERF_COLS = [
   "MoM Growth (%)", "L3M Avg (units)", "SHP (months)",
 ];
 
+/* Grouped by kind — the two stock quantities, then the two cover figures
+   derived from them, then Trade Stock. Trade Stock sits LAST of the five
+   because it is on a different basis from the other four and shouldn't be
+   read as just another column in the same series:
+     WH/DB Stock + their SHP -> the reporting month's OPENING no-risk stock
+                                (Inventory.xlsx Month = that month)
+     Trade Stock             -> the month-END trading position
+                                (no-risk + short-exp, i.e. next month's
+                                 opening) — this is what the loss split uses. */
 const LOSS_COLS = [
   "#", "Agency", "Item Code", "Item Name",
   "Actual Sales (units)", "Budget (units)",
-  "WH Stock (units)", "DB Stock (units)", "Trade Stock (units)",
+  "WH Stock (units)", "DB Stock (units)",
   "WH SHP (months)", "DB SHP (months)",
+  "Trade Stock (units)",
   "Raw Loss (units)", "Stockout Loss (units)", "Other Loss (units)", "Reason",
 ];
 
@@ -1638,8 +1686,6 @@ export default function Insights() {
 
               <Kpi glyph="№" delay={90}  label="Stockout SKUs"     value={kpi.stockoutSkus}             color={T.red}   sub="True supply gap" />
               <Kpi glyph="№" delay={120} label="Other-reason SKUs" value={kpi.otherSkus}                color={T.amber} sub="Stock existed, sales short" />
-              <Kpi glyph="%" delay={150} label="Unrecoverable %"   value={kpi.unrecoverablePct != null ? pct(kpi.unrecoverablePct) : "—"} color={T.red}   sub="Stockout / Raw loss" />
-              <Kpi glyph="%" delay={180} label="Recoverable %"     value={kpi.recoverablePct != null ? pct(kpi.recoverablePct) : "—"}     color={T.amber} sub="Other / Raw loss" />
               <Kpi glyph="⌂" delay={210} label="Affected Agencies" value={kpi.affectedAgencies}         color={T.red}   sub="Agencies with any loss" />
             </div>
           </>
@@ -1783,7 +1829,8 @@ export default function Insights() {
               hint="Run the engine to build the budget analysis." />
           ) : (
             <>
-              <div className="ins-scroll" style={{ overflowX: "auto", borderRadius: 12, border: `1px solid ${T.border}` }}>
+              <div className="ins-scroll ins-tablebox" style={{ ...TABLE_BOX_STYLE,
+                border: `1px solid ${T.border}` }}>
                 <table style={{ width: "100%", borderCollapse: "collapse",
                   fontFamily: FONT_MONO, fontSize: 11 }}>
                   <thead>
@@ -1875,7 +1922,8 @@ export default function Insights() {
               hint="Run the engine to build the forecast analysis." />
           ) : (
             <>
-              <div className="ins-scroll" style={{ overflowX: "auto", borderRadius: 12, border: `1px solid ${T.border}` }}>
+              <div className="ins-scroll ins-tablebox" style={{ ...TABLE_BOX_STYLE,
+                border: `1px solid ${T.border}` }}>
                 <table style={{ width: "100%", borderCollapse: "collapse",
                   fontFamily: FONT_MONO, fontSize: 11 }}>
                   <thead>
@@ -2070,7 +2118,8 @@ export default function Insights() {
             </div>
           ) : (
             <div className="ins-flip-face">
-              <div className="ins-scroll" style={{ overflowX: "auto", borderRadius: 12, border: `1px solid ${T.border}` }}>
+              <div className="ins-scroll ins-tablebox" style={{ ...TABLE_BOX_STYLE,
+                border: `1px solid ${T.border}` }}>
                 <table style={{ width: "100%", borderCollapse: "collapse",
                   fontFamily: FONT_MONO, fontSize: 11 }}>
                   <thead>
@@ -2148,7 +2197,8 @@ export default function Insights() {
               hint="Every SKU met or exceeded its budget this month." />
           ) : (
             <>
-              <div className="ins-scroll" style={{ overflowX: "auto", borderRadius: 12, border: `1px solid ${T.border}` }}>
+              <div className="ins-scroll ins-tablebox" style={{ ...TABLE_BOX_STYLE,
+                border: `1px solid ${T.border}` }}>
                 <table style={{ width: "100%", borderCollapse: "collapse",
                   fontFamily: FONT_MONO, fontSize: 11 }}>
                   <thead>
@@ -2159,11 +2209,11 @@ export default function Insights() {
                       ))}
                       <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.sky }}>Distributor sell-through</th>
                       <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.purple }}>Cur month plan</th>
-                      <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.blue }}>No-risk opening</th>
-                      <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.teal }}>No-risk opening</th>
-                      <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.muted }}>WH + DB on hand</th>
-                      <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.blue }}>WH / L3M avg</th>
-                      <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.teal }}>DB / L3M avg</th>
+                      <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.blue }}>Month opening · no-risk</th>
+                      <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.teal }}>Month opening · no-risk</th>
+                      <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.blue }}>WH opening / L3M avg</th>
+                      <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.teal }}>DB opening / L3M avg</th>
+                      <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.muted }}>Month-end · no-risk + short-exp</th>
                       <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.red }}>Budget − Actual</th>
                       <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.red }}>Raw &gt; Stock</th>
                       <th style={{ ...thStyle, fontSize: 8, padding: "3px 14px", top: 34, color: T.amber }}>Stock absorbed</th>
@@ -2206,12 +2256,6 @@ export default function Insights() {
                               ? formatNum(r.DB_Stock)
                               : <span style={{ color: T.muted, fontWeight: 400 }}>—</span>}
                           </td>
-                          <td style={{ ...tdBase, background: bg, textAlign: "right", verticalAlign: "top" }}>
-                            <div style={{ fontWeight: 800, color: stock > 0 ? T.text : T.muted }}>{formatNum(stock)}</div>
-                            <div style={{ fontSize: 9, color: T.muted, marginTop: 2 }}>
-                              WH {formatNum(r.WH_Stock_Current)} + DB {formatNum(r.DB_Stock_Current)}
-                            </div>
-                          </td>
                           <td style={{ ...tdBase, background: bg, textAlign: "right" }}>
                             {r.WH_SHP != null
                               ? <span style={{ fontWeight: 800, color: shpColor(r.WH_SHP) }}>{Number(r.WH_SHP).toFixed(2)}</span>
@@ -2221,6 +2265,15 @@ export default function Insights() {
                             {r.DB_SHP != null
                               ? <span style={{ fontWeight: 800, color: shpColor(r.DB_SHP) }}>{Number(r.DB_SHP).toFixed(2)}</span>
                               : <span style={{ color: T.muted }}>—</span>}
+                          </td>
+                          {/* Different basis from the four columns above —
+                              month-END trading position, which is what the
+                              stockout/other loss split is measured against. */}
+                          <td style={{ ...tdBase, background: bg, textAlign: "right", verticalAlign: "top" }}>
+                            <div style={{ fontWeight: 800, color: stock > 0 ? T.text : T.muted }}>{formatNum(stock)}</div>
+                            <div style={{ fontSize: 9, color: T.muted, marginTop: 2 }}>
+                              WH {formatNum(r.WH_Stock_Current)} + DB {formatNum(r.DB_Stock_Current)}
+                            </div>
                           </td>
                           <td style={{ ...tdBase, background: bg, textAlign: "right", verticalAlign: "top" }}>
                             <div style={{ color: T.red, fontWeight: 900, fontSize: 13 }}>{formatNum(raw)}</div>

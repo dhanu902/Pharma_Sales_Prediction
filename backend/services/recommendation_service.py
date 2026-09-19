@@ -73,19 +73,14 @@ FORECAST_QTY_CANDIDATES = [
 # COVER USES NO-RISK STOCK ONLY (WH + DB NoRisk): short-expiry stock may
 # lapse before it sells, so it is not dependable cover. Trade is still
 # loaded for display, matching the Inventory page cards.
-WH_CANDIDATES = ["Primary_Trade_Qty", "WH_Stock", "WH_Qty",
-                 "Available_Primary_Qty", "Warehouse_Qty", "Primary_Qty", "WH"]
-DB_CANDIDATES = ["Distributor_Trade_Qty", "DB_Stock", "DB_Qty",
-                 "Distributor_Qty", "DB"]
+WH_CANDIDATES = ["Primary_Trade_Qty", "WH_Stock", "WH_Qty", "Available_Primary_Qty", "Warehouse_Qty", "Primary_Qty", "WH"]
+DB_CANDIDATES = ["Distributor_Trade_Qty", "DB_Stock", "DB_Qty", "Distributor_Qty", "DB"]
 WH_NORISK_CANDIDATES = ["Primary_NoRisk_Qty", "WH_NoRisk_Qty", "WH_NoRisk"]
 DB_NORISK_CANDIDATES = ["Distributor_NoRisk_Qty", "DB_NoRisk_Qty", "DB_NoRisk"]
-TOTAL_STOCK_CANDIDATES = ["TradeStock", "Trade_Stock", "Trade_Stock_Qty",
-                          "Total_Stock", "Total_Qty", "Physical_Stock",
-                          "Opening_Stock", "Closing_Stock"]
+TOTAL_STOCK_CANDIDATES = ["TradeStock", "Trade_Stock", "Trade_Stock_Qty", "Total_Stock", "Total_Qty", "Physical_Stock", "Opening_Stock", "Closing_Stock"]
 ABC_CANDIDATES = ["ABC_Class", "Classification", "Class", "ABC"]
 AGENCY_CANDIDATES = ["AgencyName", "Agency"]
-HORIZON_IDX_CANDIDATES = ["Horizon", "Months_Ahead", "Horizon_Index",
-                          "Horizon_Month_Index", "M_Plus"]
+HORIZON_IDX_CANDIDATES = ["Horizon", "Months_Ahead", "Horizon_Index", "Horizon_Month_Index", "M_Plus"]
 MONTH_LABEL_CANDIDATES = ["Forecast_Month", "Target_Month", "Month"]
 
 
@@ -343,6 +338,156 @@ def _load_business_rules() -> Optional[pd.DataFrame]:
 # PLANNER SUMMARY
 # ============================================================
 
+# ============================================================
+# LICENCE DETAIL — per-SKU bands behind the constraints card
+# ============================================================
+LICENCE_BANDS = [
+    ("expired",   "Expired"),
+    ("risk_1y",   "< 1 yr (Risk)"),
+    ("alert_18m", "1–1.5 yr (Alert)"),
+    ("safe",      "> 1.5 yr (Safe)"),
+    ("no_data",   "No Data"),
+]
+
+
+def _licence_band_key(days) -> str:
+    """
+    Days-to-expiry -> band key. Thresholds match the engine's
+    LICENCE_RISK_DAYS / LICENCE_ALERT_DAYS so the card, this table and the
+    planner's own scoring all cut at the same points.
+
+    NaN/NaT -> "no_data". A SKU with no licence row, or a blank/unparseable
+    date, is INVISIBLE risk, not zero risk — it gets its own band rather
+    than being dropped or silently treated as safe.
+    """
+    if days is None or pd.isna(days):
+        return "no_data"
+    d = float(days)
+    if d < 0:
+        return "expired"
+    if d < 365:
+        return "risk_1y"
+    if d < 548:
+        return "alert_18m"
+    return "safe"
+
+
+def build_licence_detail(current: pd.DataFrame,
+                         licence: Optional[pd.DataFrame],
+                         as_of: pd.Timestamp):
+    """
+    One row per SKU in the PLANNER UNIVERSE with its import and
+    registration licence band, plus the band counts derived from those
+    very rows.
+
+    Scoped to the universe (not to License.xlsx) on purpose: a budgeted SKU
+    with no licence row is exactly the "No Data" case the constraints card
+    reports, so it must appear here too — otherwise clicking "Import No
+    Data · 317" would show fewer than 317 rows.
+
+    Returns (detail_records, counts) where counts has the same shape the
+    summary card renders:
+        {"import": {expired, risk_1y, alert_18m, safe, no_data},
+         "registration": {...}}
+    """
+    empty_counts = {
+        side: {k: 0 for k, _ in LICENCE_BANDS}
+        for side in ("import", "registration")
+    }
+    if current is None or current.empty:
+        return [], empty_counts
+
+    det = pd.DataFrame({COL_ITEM: pd.unique(current[COL_ITEM].astype(str))})
+
+    if licence is not None and not licence.empty:
+        lic = licence.copy()
+        lic[COL_ITEM] = lic[COL_ITEM].astype(str)
+        det = det.merge(
+            lic[[COL_ITEM, COL_IMPORT_EXPIRY, COL_REG_EXPIRY]],
+            on=COL_ITEM, how="left",
+        )
+    else:
+        det[COL_IMPORT_EXPIRY] = pd.NaT
+        det[COL_REG_EXPIRY] = pd.NaT
+
+    det["import_days"] = (pd.to_datetime(det[COL_IMPORT_EXPIRY], errors="coerce") - as_of).dt.days
+    det["reg_days"]    = (pd.to_datetime(det[COL_REG_EXPIRY],    errors="coerce") - as_of).dt.days
+    det["import_band"] = det["import_days"].map(_licence_band_key)
+    det["reg_band"]    = det["reg_days"].map(_licence_band_key)
+
+    # Attach the owning agency where the master list can supply it — a bare
+    # ItemCode isn't actionable for a planner chasing a renewal.
+    try:
+        lookup = _load_agency_lookup() or {}
+    except Exception:
+        lookup = {}
+    meta = [lookup.get(str(c)) or {} for c in det[COL_ITEM]]
+    det["agency"]      = [m.get("agency") or None for m in meta]
+    det["agency_code"] = [m.get("agency_code") or None for m in meta]
+
+    counts = {
+        "import":       det["import_band"].value_counts().to_dict(),
+        "registration": det["reg_band"].value_counts().to_dict(),
+    }
+    counts = {
+        side: {k: int(counts[side].get(k, 0)) for k, _ in LICENCE_BANDS}
+        for side in ("import", "registration")
+    }
+
+    def _iso(v):
+        ts = pd.to_datetime(v, errors="coerce")
+        return None if pd.isna(ts) else ts.strftime("%Y-%m-%d")
+
+    records = [{
+        "item_code":     str(r[COL_ITEM]),
+        "agency":        r["agency"] or None,
+        "agency_code":   r["agency_code"] or None,
+        "import_expiry": _iso(r[COL_IMPORT_EXPIRY]),
+        "import_days":   None if pd.isna(r["import_days"]) else int(r["import_days"]),
+        "import_band":   r["import_band"],
+        "reg_expiry":    _iso(r[COL_REG_EXPIRY]),
+        "reg_days":      None if pd.isna(r["reg_days"]) else int(r["reg_days"]),
+        "reg_band":      r["reg_band"],
+    } for _, r in det.iterrows()]
+
+    return records, counts
+
+
+def get_licence_detail() -> dict:
+    """
+    Per-SKU licence breakdown for the Recommend page's licence overview.
+
+    Runs the same loaders and the same universe construction the planner
+    uses, so the row set matches the constraints card exactly.
+    """
+    as_of = pd.Timestamp.today().normalize()
+    licence = _load_license()
+
+    inventory = _load_inventory()
+    nxt = _load_forecast()["next"]
+    current = inventory.merge(nxt, on=COL_ITEM, how="outer")
+
+    try:
+        budget_codes = load_budget_item_codes()
+    except Exception as e:
+        print(f"[RECO] budget item list unavailable ({e}) — "
+              f"licence detail NOT scoped to budgeted SKUs")
+        budget_codes = []
+    if budget_codes:
+        universe = pd.DataFrame({COL_ITEM: pd.unique(pd.Series(budget_codes))})
+        current = universe.merge(current, on=COL_ITEM, how="left")
+
+    rows, counts = build_licence_detail(current, licence, as_of)
+    return {
+        "available": licence is not None,
+        "as_of": as_of.strftime("%Y-%m-%d"),
+        "bands": [{"key": k, "label": lbl} for k, lbl in LICENCE_BANDS],
+        "counts": counts,
+        "rows": rows,
+        "n_universe": len(rows),
+    }
+
+
 def _build_summary(history: pd.DataFrame, current: pd.DataFrame,
                    licence: Optional[pd.DataFrame], result: dict,
                    as_of: pd.Timestamp, forecast_month: Optional[str]) -> dict:
@@ -379,27 +524,15 @@ def _build_summary(history: pd.DataFrame, current: pd.DataFrame,
     # Both now land in an explicit "no_data" bucket so every column sums
     # to the universe size. NO DATA is invisible risk, not zero risk —
     # surfacing the count is the point.
+    # Counts come from build_licence_detail() — the SAME per-SKU rows the
+    # licence drill-down table renders. Deriving the card from the detail
+    # (rather than counting a separate frame) means the two can never
+    # disagree: click into any band and you get exactly that many rows.
     lic_summary = {"available": licence is not None}
     if licence is not None and not licence.empty:
-        n_universe = int(current[COL_ITEM].nunique())
-        imp_days = (licence[COL_IMPORT_EXPIRY] - as_of).dt.days
-        reg_days = (licence[COL_REG_EXPIRY] - as_of).dt.days
-
-        def _bands(days):
-            b = {
-                "expired": int((days < 0).sum()),
-                "risk_1y": int(((days >= 0) & (days < 365)).sum()),
-                "alert_18m": int(((days >= 365) & (days < 548)).sum()),
-                "safe": int((days >= 548).sum()),
-            }
-            # universe minus everything banded: covers SKUs absent from
-            # License.xlsx AND NaT dates in one number. max(0,...) guards
-            # the fallback where licence data wasn't budget-filtered.
-            b["no_data"] = max(0, n_universe - sum(b.values()))
-            return b
-
-        lic_summary["import"] = _bands(imp_days)
-        lic_summary["registration"] = _bands(reg_days)
+        _detail, _counts = build_licence_detail(current, licence, as_of)
+        lic_summary["import"] = _counts["import"]
+        lic_summary["registration"] = _counts["registration"]
 
     if forecast_month is None:
         forecast_month = (as_of + pd.DateOffset(months=1)).strftime("%Y-%m")

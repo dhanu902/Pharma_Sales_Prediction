@@ -13,6 +13,7 @@ from flask import Blueprint, jsonify, request
 from services.recommendation_service import (
     get_recommendations,
     get_recommendations_by_agency,
+    get_licence_detail,
 )
 
 recommendation_bp = Blueprint("recommendation", __name__)
@@ -68,6 +69,25 @@ def recommendations_by_agency():
             "kpis": result["kpis"],
             "run_meta": result["run_meta"],
         })
+    except NotImplementedError as e:
+        return jsonify({"error": f"data source not wired: {e}"}), 501
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ============================================================
+# LICENCE DETAIL — the per-SKU rows behind the "Supply
+# Constraints — Licences" card. Its own endpoint rather than
+# another key on /results_by_agency: this is one row per SKU
+# across the whole universe (~760 rows), needed only when the
+# planner flips to the licence view.
+# ============================================================
+@recommendation_bp.route("/licence_detail", methods=["GET"])
+def licence_detail():
+    """No query params — returns every SKU with its import and
+    registration band, plus the band counts those rows produce."""
+    try:
+        return jsonify(get_licence_detail())
     except NotImplementedError as e:
         return jsonify({"error": f"data source not wired: {e}"}), 501
     except Exception as e:

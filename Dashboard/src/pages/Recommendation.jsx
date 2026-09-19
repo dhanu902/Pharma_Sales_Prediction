@@ -7,17 +7,57 @@
 //      the backend aggregates them per agency (sums, worst-case action).
 // Consumes GET /api/recommendation/results_by_agency.
 //
-// Layout (planner-style — situation first, actions second):
-//   1. Glass header + confidence pill + refresh
-//   2. Planner summary: Forecast | Inventory | Licences | Coverage gauge
-//   3. Action KPI strip
-//   4. Factor coverage chips
-//   5. Segmented action tabs + search -> paginated table (20/page)
+// v4 — TWO-PANEL layout. The planner summary moved from a full-width row
+//      above the actions into a left sidebar, so the situation stays in
+//      view while you work the recommendations instead of scrolling away.
+//
+// v5 — MANUAL TRIGGER ONLY. Previously fetchResults() ran in a mount
+//      useEffect, so navigating away to another page and back re-ran the
+//      full planner every time (page unmounts/remounts on route change).
+//      Now results only load when the user clicks "Run Planner", and the
+//      last successful result is cached in a module-level variable so
+//      revisiting the page shows what you already had instead of a blank
+//      screen or a silent refetch. Same pattern applied to the licence
+//      overview fetch.
+//
+// Layout:
+//   1. Glass header + confidence pill + Run Planner
+//   2. Two panels, side by side (they wrap to stacked on narrow screens):
+//        LEFT  — Situation: Forecast Summary / Inventory Status /
+//                Supply Constraints — Licences / Factor Coverage gauge
+//        RIGHT — Work: action KPI strip, factor chips, segmented tabs
+//                + search, paginated table (20/page)
+//   3. Pending-factors footnote, full width beneath both
 import React, { useEffect, useMemo, useState } from "react";
 import T from "../theme";
 
 const API_URL = "/api/recommendation/results_by_agency";
+const LICENCE_URL = "/api/recommendation/licence_detail";
 const PAGE_SIZE = 20;
+
+/* Height of a table's scrollable body. The BODY scrolls, not the page:
+   with the header pinned and the wheel captured inside this box, a long
+   result set no longer drags the whole dashboard down with it. */
+const TABLE_BODY_MAX_H = 460;
+
+/* Module-level caches — live outside the component so they survive the
+   component being unmounted (e.g. navigating to another page) and
+   remounted (navigating back). This is NOT persisted to disk/localStorage;
+   it just avoids re-fetching within the same browser tab session.
+   Reset to null on a full page reload, same as before. */
+let _recCache = null;   // last successful /results_by_agency payload
+let _licCache = null;   // last successful /licence_detail payload
+
+/* Licence band presentation — order and colour shared by the summary
+   chips and the detail table so a band always looks the same. */
+const LIC_BANDS = [
+  { key: "expired",   label: "Expired",          color: T.red },
+  { key: "risk_1y",   label: "< 1 yr (Risk)",    color: T.red },
+  { key: "alert_18m", label: "1–1.5 yr (Alert)", color: T.amber },
+  { key: "safe",      label: "> 1.5 yr (Safe)",  color: T.green },
+  { key: "no_data",   label: "No Data",          color: T.muted },
+];
+const LIC_BAND = Object.fromEntries(LIC_BANDS.map(b => [b.key, b]));
 
 /* ─── Helpers ────────────────────────────────────────────────── */
 function toNumber(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
@@ -94,6 +134,24 @@ const GlobalStyle = () => (
     }
     .rec-anim { animation: rec-fade-up 0.45s cubic-bezier(0.22,1,0.36,1) both; }
     .rec-fade { animation: rec-fade-in 0.35s ease both; }
+
+    /* Table body scrolls on its own. overscroll-behavior:contain is the
+       important bit: without it, hitting the top or bottom of the list
+       hands the wheel back to the page and the whole dashboard lurches.
+       With it, the wheel stays inside the box while the cursor is over
+       the rows, and the page scrolls normally everywhere else. */
+    .rec-tablebox { overscroll-behavior: contain; }
+    .rec-tablebox thead th { position: sticky; top: 0; z-index: 2; }
+
+    /* Panel flip */
+    @keyframes rec-flip-in {
+      from { opacity: 0; transform: perspective(1400px) rotateY(-12deg) scale(0.987); }
+      to   { opacity: 1; transform: perspective(1400px) rotateY(0deg) scale(1); }
+    }
+    .rec-flip-face { animation: rec-flip-in 0.4s cubic-bezier(0.22,1,0.36,1) both; }
+    @media (prefers-reduced-motion: reduce) {
+      .rec-flip-face { animation: rec-fade-in 0.2s ease both; }
+    }
     .rec-kpi  { transition: transform 0.22s cubic-bezier(0.22,1,0.36,1), box-shadow 0.22s ease; }
     .rec-kpi:hover { transform: translateY(-3px); box-shadow: ${SHADOW_LG}; }
     .rec-scroll::-webkit-scrollbar { height: 8px; width: 8px; }
@@ -283,6 +341,50 @@ function CoverageCard({ weight, confidence, availability, delay = 0 }) {
   );
 }
 
+/* ─── Licence overview (flip side of Recommended Actions) ─────────
+   SKU-wise breakdown behind the "Supply Constraints — Licences" card.
+   The band chips are the card's own numbers; clicking one filters the
+   table to exactly those SKUs. Counts come from the same rows the table
+   renders, so a chip reading 317 always opens 317 rows. ─────────── */
+function LicenceBandChip({ band, count, active, onClick, side }) {
+  const b = LIC_BAND[band] || { label: band, color: T.muted };
+  return (
+    <button className="rec-btn" onClick={onClick} style={{
+      background: active ? b.color + "18" : T.card,
+      border: `1px solid ${active ? b.color + "66" : T.border}`,
+      color: active ? b.color : T.muted,
+      borderRadius: 10, padding: "7px 12px", cursor: "pointer",
+      fontFamily: FONT_UI, textAlign: "left", minWidth: 116,
+      display: "flex", flexDirection: "column", gap: 2 }}>
+      <span style={{ fontSize: 9, fontWeight: 800, textTransform: "uppercase",
+        letterSpacing: 0.8, opacity: active ? 1 : 0.85 }}>{side} · {b.label}</span>
+      <span style={{ fontSize: 16, fontWeight: 900, fontFamily: FONT_MONO,
+        color: active ? b.color : T.text }}>{formatNum(count)}</span>
+    </button>
+  );
+}
+
+function LicenceDaysCell({ days, band, expiry, bg }) {
+  const b = LIC_BAND[band] || { label: band, color: T.muted };
+  return (
+    <td style={{ ...tdBase, background: bg, whiteSpace: "nowrap" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+        <span style={{ width: 7, height: 7, borderRadius: "50%", flexShrink: 0,
+          background: b.color }} />
+        <span style={{ color: b.color, fontWeight: 800, fontSize: 10.5,
+          fontFamily: FONT_UI }}>{b.label}</span>
+      </div>
+      <div style={{ fontSize: 9.5, color: T.muted, marginTop: 3, fontFamily: FONT_MONO }}>
+        {expiry
+          ? <>{expiry}{days != null && <> · {days < 0
+              ? `${formatNum(Math.abs(days))}d ago`
+              : `in ${formatNum(days)}d`}</>}</>
+          : "no licence date on file"}
+      </div>
+    </td>
+  );
+}
+
 function SectionLabel({ children, accent }) {
   const col = accent || T.muted;
   return (
@@ -469,15 +571,33 @@ const tdBase = {
 };
 
 /* ═══════════════════════════════════════════════════════════════
-   MAIN COMPONENT — data logic identical to previous version
+   MAIN COMPONENT — data logic identical to previous version,
+   except results are now MANUALLY TRIGGERED (see v5 note above).
 ════════════════════════════════════════════════════════════════ */
 export default function Recommendations() {
-  const [data, setData]       = useState(null);
-  const [loading, setLoading] = useState(true);
+  // Initialize from the module-level cache so a remount (nav away + back)
+  // shows the last run instead of blanking. `null` until the user has
+  // clicked "Run Planner" at least once in this browser session.
+  const [data, setData]       = useState(_recCache);
+  const [loading, setLoading] = useState(false);
   const [error, setError]     = useState("");
   const [tab, setTab]         = useState("ALL");
   const [search, setSearch]   = useState("");
   const [page, setPage]       = useState(1);
+
+  /* ── Licence overview (flip side) ──
+     `showLicence` flips ONLY the right-hand panel; the left situation
+     sidebar stays put. Data is fetched lazily on first flip — it's a row
+     per SKU across the whole universe, so there's no reason to pull it
+     for planners who never open the view. Cached the same way as the
+     main results so flipping back after navigating away doesn't refetch. */
+  const [showLicence, setShowLicence]   = useState(false);
+  const [licData, setLicData]           = useState(_licCache);
+  const [licLoading, setLicLoading]     = useState(false);
+  const [licSide, setLicSide]           = useState("import");   // "import" | "registration"
+  const [licBand, setLicBand]           = useState("ALL");
+  const [licSearch, setLicSearch]       = useState("");
+  const [licPage, setLicPage]           = useState(1);
 
   const fetchResults = async () => {
     setLoading(true); setError("");
@@ -486,12 +606,58 @@ export default function Recommendations() {
       const j = await res.json();
       if (!res.ok) throw new Error(j.error || `HTTP ${res.status}`);
       setData(j);
+      _recCache = j; // remember across remounts
     } catch (e) { setError(e.message); }
     finally { setLoading(false); }
   };
 
-  useEffect(() => { fetchResults(); }, []);
+  const fetchLicence = async () => {
+    setLicLoading(true);
+    try {
+      const res = await fetch(LICENCE_URL);
+      const j = await res.json();
+      if (!res.ok) throw new Error(j.error || `HTTP ${res.status}`);
+      setLicData(j);
+      _licCache = j; // remember across remounts
+    } catch (e) { setLicData({ rows: [], counts: null, error: e.message }); }
+    finally { setLicLoading(false); }
+  };
+
+  // NOTE: no mount-time fetchResults() call anymore. Data only loads when
+  // the person clicks "Run Planner". This is the actual fix for the
+  // "reruns every time I switch pages" issue — that useEffect used to
+  // fire on every remount of this component (i.e. every page visit).
+  useEffect(() => { if (showLicence && !licData && !licLoading) fetchLicence(); }, [showLicence]);
   useEffect(() => setPage(1), [tab, search]);
+  useEffect(() => setLicPage(1), [licSide, licBand, licSearch]);
+
+  /* Licence rows filtered by the active side + band + search. The band
+     key is read from whichever side is selected, so the row count always
+     equals the chip the planner clicked. */
+  const licRows = useMemo(() => {
+    const all = (licData && licData.rows) || [];
+    const bandKey = licSide === "import" ? "import_band" : "reg_band";
+    let r = licBand === "ALL" ? all : all.filter(x => x[bandKey] === licBand);
+    if (licSearch.trim()) {
+      const q = licSearch.trim().toLowerCase();
+      r = r.filter(x =>
+        String(x.item_code || "").toLowerCase().includes(q) ||
+        String(x.agency || "").toLowerCase().includes(q) ||
+        String(x.agency_code || "").toLowerCase().includes(q));
+    }
+    // Soonest-expiring first — that's the queue a planner works down.
+    const dayKey = licSide === "import" ? "import_days" : "reg_days";
+    return [...r].sort((a, b) => {
+      const av = a[dayKey], bv = b[dayKey];
+      if (av == null && bv == null) return 0;
+      if (av == null) return 1;          // no-data sinks to the bottom
+      if (bv == null) return -1;
+      return av - bv;
+    });
+  }, [licData, licSide, licBand, licSearch]);
+
+  const licPageRows = licRows.slice((licPage - 1) * PAGE_SIZE, licPage * PAGE_SIZE);
+  const licCounts = (licData && licData.counts && licData.counts[licSide]) || {};
 
   // CHANGED (agency-wise): rows are agencies; search matches agency name/code
   const rows = useMemo(() => {
@@ -586,7 +752,7 @@ export default function Recommendations() {
                     {formatNum(run_meta.n_recommendations)} actions
                   </span>
                 </>
-              ) : "Forecast · inventory · licence signals → prioritised prevention actions."}
+              ) : "Forecast · inventory · licence signals → prioritised prevention actions. Click Run Planner to load."}
             </div>
           </div>
         </div>
@@ -612,9 +778,26 @@ export default function Recommendations() {
         </div>
       )}
 
-      {/* ── Planner summary ── */}
+      {/* ══════════════════════════════════════════════════════════
+          TWO-PANEL LAYOUT
+            left  — the SITUATION: what the planner is looking at
+                    (forecast, inventory, licences, factor coverage).
+                    Reference material, so it stays visible beside the
+                    work rather than pushing it down the page.
+            right — the WORK: recommended actions, then the table.
+          Both are flex items that wrap, so on a narrow screen the
+          sidebar drops above the actions and everything stays readable.
+      ═════════════════════════════════════════════════════════= */}
+      <div style={{ display: "flex", gap: 16, alignItems: "flex-start", flexWrap: "wrap" }}>
+
+      {/* ── LEFT: Planner summary ── */}
+      <aside style={{ flex: "1 1 290px", maxWidth: 340, minWidth: 260 }}>
       <SectionLabel accent={T.blue}>Situation — Planner Summary</SectionLabel>
-      <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 22 }}>
+      {/* Grid, not flex: in a flex column the cards' own `flex: 1` would
+          stretch them to equal heights, padding the 3-row Forecast card
+          out to match the 10-row Licences card. Grid rows size to content
+          and ignore the flex shorthand entirely. */}
+      <div style={{ display: "grid", gap: 12, marginBottom: 22 }}>
         <SummaryCard title="Forecast Summary" accent={T.blue} glyph="◔" delay={0}
           rows={[
             ["Forecast Month", f.month ?? "—"],
@@ -648,10 +831,156 @@ export default function Recommendations() {
         <CoverageCard weight={factor_coverage.weight_covered} confidence={confidence}
           availability={availability} delay={120} />
       </div>
+      </aside>
+
+      {/* ── RIGHT: actions + table, as its own raised panel ──
+          Given a surface + border of its own (like the Forecast page's
+          "SKU Detail" block) so it reads as a distinct working area
+          rather than loose content floating beside the sidebar. */}
+      <main style={{ flex: "1 1 620px", minWidth: 0,
+        background: T.card, border: `1px solid ${T.border}`, borderRadius: 18,
+        padding: "18px 20px 20px", boxShadow: SHADOW_MD,
+        position: "relative", overflow: "hidden" }}>
+        <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3,
+          background: `linear-gradient(90deg, ${showLicence ? T.purple : T.red}, ${(showLicence ? T.purple : T.red)}22 60%, transparent)` }} />
+
+      {/* Panel header + flip control */}
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between",
+        gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+        <div>
+          <div style={{ fontSize: 10, color: showLicence ? T.purple : T.red,
+            textTransform: "uppercase", letterSpacing: 2, fontWeight: 900 }}>
+            {showLicence ? "Licence Overview" : "Recommended Actions"}
+          </div>
+          <div style={{ fontSize: 10.5, color: T.muted, marginTop: 3 }}>
+            {showLicence
+              ? "SKU-wise breakdown behind the supply-constraints card"
+              : "Prioritised prevention actions, agency by agency"}
+          </div>
+        </div>
+        <button className="rec-btn" onClick={() => setShowLicence(v => !v)}
+          title={showLicence ? "Back to recommended actions" : "Show the licence breakdown"}
+          style={{
+            background: showLicence ? T.purple : T.card,
+            border: `1px solid ${showLicence ? T.purple : T.border}`,
+            color: showLicence ? "#fff" : T.purple,
+            borderRadius: 999, padding: "7px 15px", cursor: "pointer",
+            fontSize: 10.5, fontWeight: 800, fontFamily: FONT_UI,
+            display: "inline-flex", alignItems: "center", gap: 6,
+            boxShadow: showLicence ? "none" : SHADOW_SM }}>
+          <span style={{ fontSize: 12, lineHeight: 1 }}>⇄</span>
+          {showLicence ? "Show actions" : "Licence overview"}
+        </button>
+      </div>
+
+      {showLicence ? (
+      /* ══════════ FLIP SIDE — LICENCE OVERVIEW ══════════ */
+      <div className="rec-flip-face">
+        {/* side toggle */}
+        <div style={{ display: "flex", gap: 8, alignItems: "center",
+          flexWrap: "wrap", marginBottom: 12 }}>
+          <div style={{ display: "inline-flex", background: T.surface,
+            border: `1px solid ${T.border}`, borderRadius: 999, padding: 3 }}>
+            {[["import", "Import Licence"], ["registration", "Registration"]].map(([k, l]) => (
+              <button key={k} className="rec-btn"
+                onClick={() => { setLicSide(k); setLicBand("ALL"); }}
+                style={{ border: "none", cursor: "pointer", borderRadius: 999,
+                  padding: "6px 14px", fontSize: 10.5, fontWeight: 800,
+                  fontFamily: FONT_UI,
+                  background: licSide === k ? T.purple : "transparent",
+                  color: licSide === k ? "#fff" : T.muted }}>{l}</button>
+            ))}
+          </div>
+          <div style={{ flex: 1 }} />
+          <div style={{ display: "flex", alignItems: "center", gap: 6,
+            background: T.card, border: `1px solid ${T.border}`, borderRadius: 10,
+            boxShadow: SHADOW_SM, padding: "4px 12px" }}>
+            <span style={{ fontSize: 9, color: T.muted, fontWeight: 800,
+              textTransform: "uppercase", letterSpacing: 1 }}>Search</span>
+            <input value={licSearch} onChange={(e) => setLicSearch(e.target.value)}
+              placeholder="SKU or agency…"
+              style={{ background: "transparent", border: "none", color: T.text,
+                fontSize: 12.5, fontFamily: FONT_MONO, fontWeight: 600,
+                padding: "6px 4px", outline: "none", width: 150 }} />
+          </div>
+        </div>
+
+        {/* band chips — the card's numbers, clickable */}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
+          <LicenceBandChip band="ALL" side="All" count={(licData && licData.rows ? licData.rows.length : 0)}
+            active={licBand === "ALL"} onClick={() => setLicBand("ALL")} />
+          {LIC_BANDS.map(b => (
+            <LicenceBandChip key={b.key} band={b.key}
+              side={licSide === "import" ? "Import" : "Reg."}
+              count={licCounts[b.key] || 0}
+              active={licBand === b.key} onClick={() => setLicBand(b.key)} />
+          ))}
+        </div>
+
+        {licLoading ? <TableSkeleton rows={7} />
+          : !licData
+          ? <EmptyState glyph="▶" title="Licence data not loaded yet"
+              hint="It loads automatically the first time you open this view." />
+          : (licData && licData.available === false)
+          ? <EmptyState glyph="◌" title="Licence data not collected"
+              hint="License.xlsx is not wired up yet, so no bands can be computed." />
+          : licRows.length === 0
+          ? <EmptyState glyph="✓" title="No SKUs in this band"
+              hint="Try another band, or clear the search." />
+          : (
+          <>
+            {/* BODY scrolls, header stays pinned, page stays put */}
+            <div className="rec-scroll rec-tablebox" style={{ overflow: "auto",
+              maxHeight: TABLE_BODY_MAX_H, borderRadius: 12, border: `1px solid ${T.border}` }}>
+              <table style={{ width: "100%", borderCollapse: "collapse",
+                fontFamily: FONT_MONO, fontSize: 11 }}>
+                <thead>
+                  <tr>{["#", "Item Code", "Agency", "Import Licence", "Registration"]
+                    .map(h => <th key={h} style={thStyle}>{h}</th>)}</tr>
+                </thead>
+                <tbody>
+                  {licPageRows.map((r, idx) => {
+                    const rowNum = (licPage - 1) * PAGE_SIZE + idx + 1;
+                    const bg = idx % 2 === 0 ? T.card : T.surface + "66";
+                    return (
+                      <tr key={`${r.item_code}-${rowNum}`} className="rec-row">
+                        <td style={{ ...tdBase, background: bg, color: T.muted,
+                          textAlign: "right", minWidth: 36 }}>{rowNum}</td>
+                        <td style={{ ...tdBase, background: bg, color: T.blue, fontWeight: 900 }}>
+                          {r.item_code}
+                        </td>
+                        <td style={{ ...tdBase, background: bg, fontFamily: FONT_UI,
+                          fontWeight: 700, color: T.text, minWidth: 150 }}>
+                          {r.agency || <span style={{ color: T.muted, fontWeight: 400 }}>—</span>}
+                          {r.agency_code && (
+                            <div style={{ fontSize: 9, color: T.muted, fontWeight: 500,
+                              marginTop: 2 }}>{r.agency_code}</div>
+                          )}
+                        </td>
+                        <LicenceDaysCell days={r.import_days} band={r.import_band}
+                          expiry={r.import_expiry} bg={bg} />
+                        <LicenceDaysCell days={r.reg_days} band={r.reg_band}
+                          expiry={r.reg_expiry} bg={bg} />
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <Pagination page={licPage} setPage={setLicPage} total={licRows.length} accent={T.purple} />
+          </>
+        )}
+      </div>
+      ) : (
+      /* ══════════ FRONT — RECOMMENDED ACTIONS ══════════ */
+      <div className="rec-flip-face">
 
       {/* ── Action KPI strip ── */}
-      <SectionLabel accent={T.red}>Recommended Actions</SectionLabel>
-      <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 22 }}>
+      {/* auto-fit grid: five across when the panel is wide, folding to
+          three/two as it narrows, without any of them dropping to a
+          lonely full-width row the way flex-wrap does. */}
+      <div style={{ display: "grid", gap: 12, marginBottom: 22,
+        gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))" }}>
         <Kpi glyph="⊘" delay={0}   label="Stop Procurement" value={formatNum(kpis.stop_procurement)} color={T.red}    sub="Registration expired" />
         <Kpi glyph="✦" delay={30}  label="Renew Licence"    value={formatNum(kpis.renew_licence)}    color={T.amber}  sub="Import licence < 1 yr" />
         <Kpi glyph="▲" delay={60}  label="Reorder Urgent"   value={formatNum(kpis.critical)}         color={T.red}    sub="Cover critically low" />
@@ -708,12 +1037,10 @@ export default function Recommendations() {
         </div>
       </div>
 
-      {/* ── Table card ── */}
-      <div className="rec-fade" key={tab} style={{ background: T.card, border: `1px solid ${T.border}`,
-        borderRadius: 16, padding: "18px 20px", boxShadow: SHADOW_MD,
-        position: "relative", overflow: "hidden" }}>
-        <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3,
-          background: `linear-gradient(90deg, ${tabAccent}, ${tabAccent}22 60%, transparent)` }} />
+      {/* ── Table block ──
+          No longer its own bordered card: the whole right panel is the
+          card now, so nesting a second one just drew a box inside a box. */}
+      <div className="rec-fade" key={tab}>
 
         {/* Toolbar */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between",
@@ -736,12 +1063,16 @@ export default function Recommendations() {
 
         {loading ? (
           <TableSkeleton rows={7} />
+        ) : !data ? (
+          <EmptyState glyph="▶" title="Planner hasn't run yet"
+            hint="Click “Run Planner” above to fetch recommendations." />
         ) : rows.length === 0 ? (
           <EmptyState glyph="✓" title="No recommendations in this view"
             hint="No SKUs currently need this action." />
         ) : (
           <>
-            <div className="rec-scroll" style={{ overflowX: "auto", borderRadius: 12, border: `1px solid ${T.border}` }}>
+            <div className="rec-scroll rec-tablebox" style={{ overflow: "auto",
+              maxHeight: TABLE_BODY_MAX_H, borderRadius: 12, border: `1px solid ${T.border}` }}>
               <table style={{ width: "100%", borderCollapse: "collapse",
                 fontFamily: FONT_MONO, fontSize: 11 }}>
                 <thead>
@@ -829,6 +1160,12 @@ export default function Recommendations() {
             <Pagination page={page} setPage={setPage} total={rows.length} accent={tabAccent} />
           </>
         )}
+      </div>
+
+      </div>
+      )}
+
+      </main>
       </div>
 
       {/* ── Pending-factors footnote ── */}
